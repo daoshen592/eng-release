@@ -6,9 +6,11 @@
  *   - 音频：先回缓存、后台更新（stale-while-revalidate，听得越多缓存越全）
  *   - progress.php：绝不缓存（进度要实时读写）
  *
- * VER 只在 CORE 列表本身变化时才需要改（用来清掉旧缓存里的废弃条目）。
+ * VER 只在 CORE 列表「删掉」条目时才需要改（用来清掉旧缓存里的废弃条目）。
+ * 只往里加条目时不用改：install 时 caches.open(VER) 打开的是同一个缓存，
+ * add 会把新条目补进去，老条目继续有效，访客也不必重新预缓存 3.5MB。
  */
-const VER = 'chunk-20261117d';
+const VER = 'chunk-20261206a';
 const CORE = [
   './',
   'index.html',
@@ -20,6 +22,9 @@ const CORE = [
   'search.js',
   'profile.js',
   'vendor/ts-fsrs.umd.js',
+  /* 首页只加载这份 63KB 索引；全量句库/词表虽不参与首屏，
+     仍留在 CORE 里 —— 断网时点「开始」和进「背单词」还能用 */
+  'data/sentences.idx.js',
   'data/sentences.js',
   'data/words.js',
   'data/audio_extra.js',

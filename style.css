@@ -246,11 +246,26 @@ h1 {
 
 /* 页脚：说明一行 + 来源与许可一行（CC BY 要求署名，必须留在页面上） */
 .footwrap {
-  position: absolute; left: 0; right: 0; bottom: 16px;
+  position: static;
   display: flex; flex-direction: column; align-items: center; gap: 6px;
   padding: 0 20px; text-align: center;
 }
 .foot { font-size: 12px; color: #4c5566; }
+
+/* 今日学习量：只显示当前档案自己那一份，一行排开。
+   字号比下面的页脚说明大半档（13px / 数字 14px），眼睛能一眼扫到；
+   「今日 · 档案名」沿用主题的琥珀色，数字用亮一档的白，其余保持页脚的灰。 */
+.daily {
+  display: flex; align-items: baseline; justify-content: center; flex-wrap: wrap;
+  gap: 6px 22px; margin-bottom: 11px;
+  font-family: inherit; font-size: 13px; line-height: 1.6;
+  color: #6d7688; letter-spacing: 0.01em;
+}
+.daily-who { color: #f5b942; }
+.daily-n { white-space: nowrap; }
+.daily-n b { font-weight: 600; font-size: 14px; margin-right: 4px; color: #e8edf7; }
+.daily-ok { color: #4ade80 !important; }
+.daily-bad { color: #f87171 !important; }
 .credit { font-size: 11px; line-height: 1.7; color: #3f4859; max-width: 760px; }
 .credit a { color: #59637a; text-decoration: none; border-bottom: 1px dotted rgba(120, 132, 150, 0.5); }
 .credit a:hover { color: #9aa4b6; border-bottom-color: rgba(154, 164, 182, 0.7); }
@@ -327,11 +342,17 @@ h1 {
   min-height: 0;
 }
 .blocks {
+  min-height: 0;                 /* 允许被压缩，fitBlocks 才有可测的可用高度 */
   display: flex; flex-wrap: wrap;
-  justify-content: center; align-items: flex-end;
+  /* safe center：放得下时居中，放不下时退化成顶部对齐，长句不会被裁掉上半截。
+     前一行是不认 safe 关键字的浏览器（Chrome < 115）的兜底 */
+  justify-content: center; align-content: center; align-content: safe center; align-items: flex-end;
   gap: clamp(10px, 1.4vw, 20px) clamp(12px, 1.8vw, 26px);
   padding: 8px;
+  overflow-y: auto;              /* 收字号后仍超高才滚，且只滚词块区，不带动题面/工具栏 */
+  scrollbar-width: none;
 }
+.blocks::-webkit-scrollbar { display: none; }
 
 .chunk { display: flex; flex-direction: column; align-items: center; gap: 7px; }
 .phones, .tags, .zhs { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; }
@@ -358,7 +379,8 @@ h1 {
 
 .words {
   display: flex;
-  font-size: clamp(24px, 4.4vw, 52px);
+  /* --wsize 由 app.js 的 fitBlocks() 按词块区可用高度逐档下调（长句自动收字号） */
+  font-size: var(--wsize, clamp(24px, 4.4vw, 52px));
   font-weight: 800;
   letter-spacing: -0.015em;
   line-height: 1.28;
@@ -474,7 +496,8 @@ h1 {
 
 /* ---------- 结果页 ---------- */
 #result h2 { font-size: clamp(64px, 14vw, 128px); font-weight: 900; color: var(--amber); line-height: 1; }
-.stats { display: flex; gap: 34px; margin-top: 12px; text-align: center; }
+/* 5 项统计（打对 / 未掌握 / 正确率 / 速度 / 提示）：窄屏自动换行，宽屏一行 */
+.stats { display: flex; flex-wrap: wrap; justify-content: center; gap: 18px 30px; margin-top: 12px; text-align: center; }
 .stats dt { font-size: 11px; letter-spacing: 0.14em; color: var(--dim); text-transform: uppercase; }
 .stats dd { font-size: 20px; font-weight: 800; margin-top: 6px; }
 
@@ -482,6 +505,23 @@ h1 {
 /* 电脑上卡片按内容长高；万一内容超出窗口，整屏可滚动（手机仍是卡片内滚动）
    顶对齐是为了内容超屏时 HUD 不被居中裁掉 */
 #words { overflow-y: auto; justify-content: flex-start; }
+
+/* ---------- 背单词：本轮设置（选词库 / 数量 / 抽词规则） ---------- */
+/* 在设置页时藏起模式切换条：先定这一轮背什么，再选怎么背 */
+#words.is-setup .wmodes { display: none; }
+/* 设置页还没有"这一轮"，进度与计数没有意义，留空更干净 */
+#words.is-setup .hud .count, #words.is-setup .hud .bar { visibility: hidden; }
+.wsetup {
+  width: min(720px, 100%);
+  display: flex; flex-direction: column; align-items: center;
+  gap: clamp(12px, 2.2vh, 20px);
+  padding: 4px 0;
+}
+.wset-ttl { font-size: 13px; letter-spacing: 0.18em; color: var(--dim); }
+.wset-sec { width: 100%; }
+.wsetup .srsinfo { margin: 0; }
+.wsetup .chip:disabled { opacity: 0.42; cursor: not-allowed; }
+.wsetup .levels { gap: 8px; }
 
 .wstage {
   flex: 1 0 auto; /* 可撑满剩余空间，但内容超出时不被压缩（压缩会导致内容上溢盖住 HUD） */

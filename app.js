@@ -49,11 +49,14 @@
     combo: 0,
     best: 0,
     done: 0,
+    judged: 0,          // 本轮已判句数（打对 / 跳过 / 看答案 / 提示补完都算判过）
+    curJudged: false,   // 当前句是否已记过账：一局一句只记一次，避免重复计数
     startedAt: 0,
     audio: null,
     autoSpeakTimer: 0,
     speakTimer: 0,
     watchTimer: 0,
+    fitTimer: 0,
     seqId: 0,
     answered: false,
     locked: false,
@@ -182,9 +185,20 @@
       fire();                                   // 空的，直接说：保住 iOS 的用户手势
     }
   }
-  function playSentence(s) {
-    if (s.audio) playFile("audio/" + s.audio, 1, () => speak(s.en));
-    else speak(s.en);
+  /* slow：false = 原速，true = 慢速。录音降到 0.7（不变调），TTS 走 0.65 */
+  function playSentence(s, slow) {
+    if (s.audio) playFile("audio/" + s.audio, slow ? 0.7 : 1, () => speak(s.en, slow ? 0.65 : undefined));
+    else speak(s.en, slow ? 0.65 : undefined);
+  }
+
+  /* 「默认朗读速度」：记住上次点的是「整句」还是「慢速」（Store: saySpeed），
+     新句自动朗读就按这一档起 —— 听写 / 跟打习惯固定语速时不用每句手动切。
+     工具栏仍是两个独立按钮（PC 上比「一个按钮循环两档」更快也更清楚）。 */
+  function readSaySpeed() {
+    return Store.get("saySpeed") === "slow";
+  }
+  function saveSaySpeed(slow) {
+    Store.set("saySpeed", slow ? "slow" : "normal");
   }
   function playWord(word, rate = 1) {
     const key = normKey(word.t);
@@ -284,6 +298,7 @@
     $("typer").value = "";
     state.locked = false;
     state.answered = false;
+    state.curJudged = false;
     $("skip").textContent = "跳过";
 
     if (state.mode !== "copy") blocks.classList.add("hidden-mode");
@@ -359,15 +374,44 @@
     $("total").textContent = state.queue.length;
     $("barFill").style.width = `${(state.i / state.queue.length) * 100}%`;
     paint();
-    const autoHint = state.mode === "listen" ? "先听一遍，再默写" : "1 秒后自动朗读本句";
+    /* 自动朗读只在「跟打 / 听写」下开：中译英的线索就是中文，
+       先把整句念出来等于把答案给了（想听可以点工具栏「整句 / 慢速」） */
+    const autoHint =
+      state.mode === "listen" ? "先听一遍，再默写"
+        : state.mode === "recall" ? "看中文，写出英文句子"
+          : "1 秒后自动朗读本句";
     setHintText(autoHint);
     clearTimeout(state.autoSpeakTimer);
-    state.autoSpeakTimer = setTimeout(() => {
-      if (state.cur !== s || state.locked) return;
-      playSentence(s);
-      if ($("hint").textContent === autoHint) setHintText("");
-    }, AUTO_SPEAK_DELAY);
+    if (state.mode !== "recall") {
+      state.autoSpeakTimer = setTimeout(() => {
+        if (state.cur !== s || state.locked) return;
+        playSentence(s, readSaySpeed());
+        if ($("hint").textContent === autoHint) setHintText("");
+      }, AUTO_SPEAK_DELAY);
+    }
     focusTyper();
+    /* 长句自适应：等这一帧排完再看要不要收字号 */
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(fitBlocks);
+    else fitBlocks();
+  }
+
+  /* 长句一屏看全：先按默认字号排一次，装不下就逐档收小（--wsize）。
+     只收词块区，不动题面 / 工具栏；收到 15px 或退了 14 档还不下就交给滚动。 */
+  function fitBlocks() {
+    const blocks = $("blocks");
+    if (!blocks) return;
+    const first = blocks.querySelector(".words");
+    blocks.style.removeProperty("--wsize");
+    if (!first) return;
+    let size = parseFloat(getComputedStyle(first).fontSize) || 0;
+    if (!size || !blocks.clientHeight) return;
+    let guard = 0;
+    while (size > 15 && guard++ < 14) {
+      /* 读 scrollHeight 会强制同步布局，循环里拿到的就是刚设进字号后的真实高度 */
+      if (blocks.scrollHeight <= blocks.clientHeight + 1) break;
+      size -= 2;
+      blocks.style.setProperty("--wsize", size + "px");
+    }
   }
 
   /* 中译英 / 听写：没打出来的字母保留原字宽（排版不跳），只显示一条下划线空位 */
@@ -402,11 +446,12 @@
     updateStats();
   }
 
+  /* 顶栏只留「进度 · 连击 · 速度」：正确率改按句算，中途算出来的数会误导，
+     留到结果页一次给全（打对 / 未掌握 / 正确率）。 */
   function updateStats() {
     const elapsed = state.startedAt ? (performance.now() - state.startedAt) / 1000 : 0;
     const wpm = elapsed > 1 ? Math.round(state.typedTotal / 5 / (elapsed / 60)) : 0;
     $("wpm").textContent = wpm;
-    $("acc").textContent = state.keys ? Math.round((state.okKeys / state.keys) * 100) : 100;
     $("combo").classList.toggle("hot", state.combo > 0);
     $("comboN").textContent = state.combo;
   }
@@ -599,7 +644,7 @@
     return c;
   }
 
-  function gradeSentence(ok) {
+  function gradeSentence(ok, countDaily) {
     if (!state.cur) return;
     const all = srsAll();
     const now = new Date();
@@ -621,7 +666,37 @@
     }
     all[state.cur.id] = next;
     Store.set(SRS_KEY, JSON.stringify(all));
+    /* 今日句子量：判过分才算完成。跳过（countDaily === false）和
+       中途退出（压根没走这里）都不记，与「只计完成的」口径一致 */
+    if (countDaily !== false) {
+      try {
+        if (Store.bumpDaily) Store.bumpDaily("sent", ok); // 记对错
+      } catch (e) { /* 统计失败不影响判分 */ }
+    }
+    /* 判定即结算：统计（已判 / 打对 / 未掌握）与「只练本次错句」共用这一次判定 */
+    countSentence();
     if (!ok && !state.sessionWrong.includes(state.cur.id)) state.sessionWrong.push(state.cur.id);
+  }
+
+  /* 按句记账：每句只结一次。打对、跳过、看答案、提示补完都算「判过」，
+     分母统一用本轮题数，打对 + 未掌握 = 本轮题数，两个数字能对账。 */
+  function countSentence() {
+    if (state.curJudged) return;
+    state.curJudged = true;
+    state.judged++;
+  }
+
+  /* 未掌握 = 已判 - 打对。不另存字段，少一个能算错的地方 */
+  function missedCount() {
+    return Math.max(0, state.judged - state.done);
+  }
+
+  /* 正确率按句算：打对 / 已判句数，一句一票，不受句子长短影响。
+     分母用「已判」而不是「本轮题数」：中途退出时不会拿没做过的题当错题，
+     做完一整轮时已判 = 本轮题数，两种算法结果一样。 */
+  function accText() {
+    const total = state.judged || 0;
+    return total ? Math.round((state.done / total) * 100) : 0;
   }
 
   /* 到期日 → 天序号（FSRS 的 due 是时刻，池子逻辑只看"是否到期"） */
@@ -746,6 +821,25 @@
   }
 
   function start() {
+    /* 首屏只有索引（id + 难度），没有 chunks / 音频：先补齐全量数据再按原路开局 */
+    if (!window.SENTENCES) {
+      if ($("begin").disabled) return; // 已经在加载了，别重复触发
+      $("begin").disabled = true;
+      $("begin").textContent = "正在加载句子…";
+      ensureSentences()
+        .then(() => {
+          state.data = window.SENTENCES.sentences;
+          $("begin").disabled = false;
+          updateBegin();
+          renderChips();
+          start();
+        })
+        .catch(() => {
+          $("begin").disabled = false;
+          $("begin").textContent = "句子加载失败，请刷新页面重试";
+        });
+      return;
+    }
     const pool = levelPool().slice().sort((a, b) => a.id - b.id);
     state.pool = pool.length ? pool : state.data;
     const take = state.size === "all" ? state.pool.length : Math.min(Number(state.size) || 20, state.pool.length);
@@ -760,6 +854,16 @@
   function startWrong() {
     const ids = state.sessionWrong.slice();
     if (!ids.length) return;
+    /* 与 start() 同样的守卫：只有索引时先把全量句库补齐 */
+    if (!window.SENTENCES) {
+      ensureSentences()
+        .then(() => {
+          state.data = window.SENTENCES.sentences;
+          startWrong();
+        })
+        .catch(() => {});
+      return;
+    }
     state.pool = state.data.filter((s) => ids.includes(s.id));
     state.queue = shuffle(state.pool);
     resetRun();
@@ -771,6 +875,8 @@
     state.combo = 0;
     state.best = 0;
     state.done = 0;
+    state.judged = 0;
+    state.curJudged = false;
     state.keys = 0;
     state.okKeys = 0;
     state.typedTotal = 0;
@@ -791,12 +897,27 @@
   function finish() {
     clearTimeout(state.autoSpeakTimer);
     stopAudio();
+    /* 点「结束」/ Esc 时当前句还没判过、但已经动过手 → 记进错句池，
+       让「只练本次错句」能带上它；一个字没打就退出则不算。
+       两种情况都不写 FSRS —— 中途退出不该当成答错去重排复习。 */
+    if (state.cur && !state.answered && state.typed) {
+      countSentence();
+      if (!state.sessionWrong.includes(state.cur.id)) state.sessionWrong.push(state.cur.id);
+    }
     $("resCombo").textContent = state.best;
-    $("resDone").textContent = `${state.done} 句`;
-    $("resHint").textContent = `× ${state.hintCount}`;
+    /* 统计口径（全部按句，分母统一用「已判」，能对账）：
+         打对   = 无提示打对的句数 / 已判句数（与连击同源）
+         未掌握 = 已判 - 打对（跳过 / 看答案 / 提示补完 / 中途结束），恒等于错句池句数
+         正确率 = 打对 / 已判句数，一句一票，不受句子长短影响
+         提示   = 本轮按提示的次数
+       恒等式：打对 + 未掌握 = 已判。
+       速度（WPM）只作参考，不参与判定，也不是英语能力指标。 */
+    $("resDone").textContent = `${state.done} / ${state.judged} 句`;
+    $("resMiss").textContent = `${missedCount()} 句`;
+    $("resAcc").textContent = `${accText()}%`;
     const elapsed = state.startedAt ? (performance.now() - state.startedAt) / 1000 : 0;
     $("resWpm").textContent = `${elapsed > 1 ? Math.round(state.typedTotal / 5 / (elapsed / 60)) : 0} WPM`;
-    $("resAcc").textContent = `${state.keys ? Math.round((state.okKeys / state.keys) * 100) : 100}%`;
+    $("resHint").textContent = `× ${state.hintCount}`;
     const prev = Number(Store.get("best") || 0);
     if (state.best > prev) Store.set("best", String(state.best));
     const aw = $("againWrong");
@@ -807,15 +928,40 @@
     show("result");
   }
 
+  /* ---------------- 首页「今日进度」：只显示当前档案自己的 ----------------
+     数据源：Store.daily() → { card, spell, sent }，本地自然日 0-24 时清零。
+     写入点只有三处「完成」：卡片判定（wordbook grade）、拼写判定（checkSpell）、
+     句子判分（gradeSentence）—— 跳过和中途退出都不记。
+     各档案的数据本就分开存（chunk.<档名>.daily），切换档案后自然看到各自那份。 */
+  function renderDaily() {
+    const box = $("daily");
+    if (!box) return;
+    if (!window.Store || !window.Store.daily) { box.hidden = true; return; }
+    const d = Store.daily();
+    const who = Store.label ? Store.label(Store.profile()) : "";
+    const sHit = d.spell || { ok: 0, miss: 0 };
+    const sTot = sHit.ok + sHit.miss;
+    const spHit = d.sent || { ok: 0, miss: 0 };
+    const spTot = spHit.ok + spHit.miss;
+    box.innerHTML =
+      `<span class="daily-who">今日 · ${who}</span>` +
+      `<span class="daily-n"><b>${d.card}</b>单词</span>` +
+      `<span class="daily-n"><b>${sTot}</b>拼写 <b class="daily-ok">${sHit.ok}</b>/<b class="daily-bad">${sHit.miss}</b></span>` +
+      `<span class="daily-n"><b>${spTot}</b>句子 <b class="daily-ok">${spHit.ok}</b>/<b class="daily-bad">${spHit.miss}</b></span>`;
+  }
+
   function show(id) {
     ["start", "game", "result", "words", "exam"].forEach((k) => {
       const el = $(k);
       if (el) el.classList.toggle("is-on", k === id);
     });
     // 回首页时刷新统计与按钮文案（刚练完一轮，数字可能变了）
-    if (id === "start" && state.data.length) {
-      updateBegin();
-      renderSrsInfo();
+    if (id === "start") {
+      renderDaily();
+      if (state.data.length) {
+        updateBegin();
+        renderSrsInfo();
+      }
     }
   }
 
@@ -990,9 +1136,47 @@
     [...$("orders").children].forEach((b) => b.classList.toggle("is-on", b === btn));
     updateBegin();
   });
+  /* 词库 data/words.js 有 1.3MB，首页完全用不到 —— 进背单词时再注入。
+     加载完要重建 wordbook 的词形 / 频次索引（那份索引是模块加载时建的一次）。 */
+  let wordsPromise = null;
+  function ensureWords() {
+    if (window.WORDS) return Promise.resolve();
+    if (wordsPromise) return wordsPromise;
+    wordsPromise = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "data/words.js";
+      s.onload = () => {
+        try {
+          if (window.WordBook && window.WordBook.rebuildIndex) window.WordBook.rebuildIndex();
+        } catch (e) {}
+        resolve();
+      };
+      s.onerror = () => {
+        wordsPromise = null;
+        reject(new Error("data/words.js 加载失败"));
+      };
+      document.head.appendChild(s);
+    });
+    return wordsPromise;
+  }
+
+  /* 进背单词先到「本轮设置」页：词库 / 数量 / 抽词规则自己选，不跟首页的句子难度绑定 */
   $("openWords").addEventListener("click", () => {
     show("words");
-    window.WordBook.start(state.levels);
+    if (!window.WordBook) return;
+    if (!window.WordBook.openSetup) {
+      window.WordBook.start(state.levels);
+      return;
+    }
+    window.WordBook.openSetup(state.levels);
+    if (!window.WORDS) {
+      $("wSetupInfo").textContent = "正在加载词库…";
+      ensureWords()
+        .then(() => window.WordBook.openSetup(state.levels))
+        .catch(() => {
+          $("wSetupInfo").textContent = "词库加载失败，请刷新页面重试";
+        });
+    }
   });
   window.WordBookHome = () => {
     show("start");
@@ -1007,7 +1191,7 @@
   $("home").addEventListener("click", () => show("start"));
   $("skip").addEventListener("click", () => {
     if (state.answered) { next(); return; }
-    gradeSentence(false);   // 直接跳过 = 没掌握，下一轮优先再来
+    gradeSentence(false, false); // 直接跳过 = 没掌握，下一轮优先再来；但不算"完成"，不记今日量
     state.combo = 0;
     next();
   });
@@ -1020,14 +1204,25 @@
     renderKbdBtn();
     if (state.kbdSound) clack(); // 开启时给一声反馈
   });
-  $("playSentence").addEventListener("click", () => playSentence(state.queue[state.i]));
+  /* 两键各自记下档位：下次新句自动朗读就用最后点的这一档 */
+  $("playSentence").addEventListener("click", () => {
+    saveSaySpeed(false);
+    playSentence(state.queue[state.i], false);
+  });
   $("playSlow").addEventListener("click", () => {
-    const s = state.queue[state.i];
-    if (s.audio) playFile("audio/" + s.audio, 0.7);
-    else speak(s.en, 0.65);
+    saveSaySpeed(true);
+    playSentence(state.queue[state.i], true);
   });
 
   $("stage").addEventListener("click", focusTyper);
+
+  /* 窗口尺寸变了 → 词块可用高度变了，长句字号要重算（PC 拉窗口时尤其明显） */
+  addEventListener("resize", () => {
+    clearTimeout(state.fitTimer);
+    state.fitTimer = setTimeout(() => {
+      if ($("game").classList.contains("is-on")) fitBlocks();
+    }, 180);
+  });
   $("typer").addEventListener("input", onInput);
   $("typer").addEventListener("blur", () => setTimeout(() => { if ($("game").classList.contains("is-on")) focusTyper(); }, 120));
 
@@ -1213,6 +1408,7 @@
     state.kbdSound = Store.get("kbdSound") !== "0";
     renderKbdBtn();
     syncProfileUI();
+    renderDaily(); // 今日学习量跟着换成新档案自己的那一份（不然还挂着上一个档案的名字和数字）
     renderMode();
     renderSizes();
     renderChips();
@@ -1231,9 +1427,30 @@
       } catch (e) {}
     }
     if (window.SENTENCES) return window.SENTENCES.sentences;
+    /* 只有索引（id + 难度）：首页的句数 / 难度统计 / 复习统计只用到这两项 */
+    if (window.SENT_IDX) return window.SENT_IDX.sentences.map((x) => ({ id: x.id, level: x.l }));
     const res = await fetch("data/sentences.json");
     const json = await res.json();
     return json.sentences;
+  }
+
+  /* 全量句库（2.08MB）按需注入：首页只有 63KB 的索引，真开局前补齐。
+     同一份 Promise 复用，连点「开始」也只会插一次 script。 */
+  let sentPromise = null;
+  function ensureSentences() {
+    if (window.SENTENCES) return Promise.resolve();
+    if (sentPromise) return sentPromise;
+    sentPromise = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "data/sentences.js";
+      s.onload = () => resolve();
+      s.onerror = () => {
+        sentPromise = null;
+        reject(new Error("data/sentences.js 加载失败"));
+      };
+      document.head.appendChild(s);
+    });
+    return sentPromise;
   }
 
   load()
@@ -1245,6 +1462,7 @@
       state.size = readSize();
       state.order = readOrder();
       syncProfileUI();
+      renderDaily();
       renderMode();
       renderSizes();
       renderChips();

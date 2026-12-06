@@ -27,6 +27,32 @@
   const API = "progress.php";
   const DELAY = 700; // 连续写入合并成一次
 
+  /* 每日学习量：键 chunk.<档案>.daily，值 { "2026-12-01": {card:12, spell:30, sent:20} }
+     按本地时区的自然日（0-24 时）切分，只统计"完成"的动作，见 bumpDaily。
+     只存当天：过 0 点后第一次写入就把前一天整条丢掉，不保留历史。 */
+  const DAILY = "daily";
+
+  /* 本地日期 YYYY-MM-DD（不能用 toISOString：那是 UTC，晚上 8 点后会算到第二天） */
+  function dayKey(d) {
+    const t = d || new Date();
+    return (
+      t.getFullYear() +
+      "-" + String(t.getMonth() + 1).padStart(2, "0") +
+      "-" + String(t.getDate()).padStart(2, "0")
+    );
+  }
+
+  /* 把旧格式（数字 = 总数）转成新格式 {ok, miss}。
+     旧数据没记对错，只能把旧总数先当作 ok、miss 归 0，
+     之后新的对错会真实累加进去。 */
+  function normalizeHit(v) {
+    if (v && typeof v === "object") {
+      return { ok: Number(v.ok) || 0, miss: Number(v.miss) || 0 };
+    }
+    const total = Number(v) || 0;
+    return { ok: total, miss: 0 }; // 兼容：旧的总数先塞进 ok
+  }
+
   /* 密码：解锁状态放 sessionStorage（关页面即失效），本机兜底密码放 localStorage */
   const passKey = (p) => `chunk.pass.${p}`;
   const localPassKey = (p) => `chunk.lock.${p}`;
@@ -306,6 +332,60 @@
     del: (name) => {
       localStorage.removeItem(key(name));
       schedule();
+    },
+
+    /* ---- 每日学习量 ----
+       数据结构（新旧兼容）：
+         card: 数字（判定过的卡片数，不拆对错）
+         spell / sent: 旧版是数字（总数），新版是 {ok, miss}
+       bumpDaily(kind, ok?)：
+         card → 只传 "card"（不拆对错）
+         spell / sent → 第二个参数 true=对, false=错；不传默认当对（兼容旧调用）
+       写回时整个对象只留今天这一条，昨天及更早的自动消失。 */
+    bumpDaily(kind, ok) {
+      if (!kind) return null;
+      const d = dayKey();
+      let old = {};
+      try {
+        old = JSON.parse(localStorage.getItem(key(DAILY)) || "{}") || {};
+      } catch (e) {
+        old = {};
+      }
+      const pre = old[d] || {};
+      const day = {
+        card: Number(pre.card) || 0,
+        spell: normalizeHit(pre.spell),
+        sent:  normalizeHit(pre.sent),
+      };
+      if (kind === "card") {
+        day.card = (Number(day.card) || 0) + 1;
+      } else if (kind === "spell" || kind === "sent") {
+        const bucket = day[kind];
+        const result = ok !== false; // 只有明确 false 才算错；undefined/true/其他都当对（兼容）
+        if (result) bucket.ok++; else bucket.miss++;
+      }
+      localStorage.setItem(key(DAILY), JSON.stringify({ [d]: day }));
+      schedule();
+      return day;
+    },
+
+    /* 读某档案今天的量。
+       统一返回 { card, spell:{ok,miss}, sent:{ok,miss} }，
+       旧数据（spell/sent 是纯数字）读进来时自动把数字放到 ok、miss 归 0。 */
+    daily(profile) {
+      const p = PROFILES.some(([k]) => k === (profile || "")) ? profile : cur;
+      let all = {};
+      try {
+        all = JSON.parse(localStorage.getItem(`chunk.${p}.${DAILY}`) || "{}") || {};
+      } catch (e) {
+        all = {};
+      }
+      const day = all[dayKey()] || {};
+      return {
+        card:  Number(day.card) || 0,
+        spell: normalizeHit(day.spell),
+        sent:  normalizeHit(day.sent),
+      };
     },
   };
 })();

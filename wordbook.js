@@ -11,6 +11,12 @@
   "use strict";
 
   const KEY = "srs.v2"; // 由 profile.js 按档案加前缀
+  /* 每日学习量只在这里"完成"的时刻记一笔；Store 缺失（单测环境）时静默跳过 */
+  const bumpDaily = (kind, ok) => {
+    try {
+      if (window.Store && window.Store.bumpDaily) window.Store.bumpDaily(kind, ok);
+    } catch (e) { /* 统计失败不影响学习流程 */ }
+  };
   const F = window.FSRS;
   const SCHED = F.fsrs(
     F.generatorParameters({ enable_fuzz: true, enable_short_term: false, request_retention: 0.9 })
@@ -21,7 +27,8 @@
   function roundSize() {
     let v = "20";
     try {
-      v = Store.get("size") || "20";
+      /* 背单词自己的数量优先；从没选过就沿用首页的「本轮数量」当默认 */
+      v = Store.get("wnum") || Store.get("size") || "20";
     } catch (_) { /* 无 Store 时按 20 */ }
     if (v === "all") return Infinity;
     const n = Number(v);
@@ -190,7 +197,11 @@
     return out;
   }
 
-  function buildQueue(lv, onlyDue) {
+  /* 抽词规则：智能（到期优先 + 新词补齐）/ 新词优先 / 全部随机 / 只复习到期 */
+  const RULES = ["smart", "fresh", "random", "dueonly"];
+  const RULE_CN = { smart: "智能 · 到期优先", fresh: "新词优先", random: "全部随机", dueonly: "只复习到期" };
+
+  function buildQueue(lv, rule) {
     const ROUND = roundSize();
     const all = poolWords(lv);
     const store = readStore();
@@ -202,11 +213,34 @@
       else if (isDue(r)) due.push(w);
     });
     counts = { due: due.length, fresh: fresh.length };
-    if (onlyDue) return shuffle(due).slice(0, ROUND); // 只复习：全抽待复习词
+
+    if (rule === "dueonly") return shuffle(due).slice(0, ROUND);   // 只复习：全抽到期词
+    if (rule === "random") return shuffle(all).slice(0, ROUND);    // 全部随机：整池混抽
+    if (rule === "fresh") {
+      /* 新词优先：先按频次排新词，不够再拿到期词补位 */
+      const nf = freshQ(fresh);
+      if (nf.length >= ROUND) return nf.slice(0, ROUND);
+      return nf.concat(shuffle(due)).slice(0, ROUND);
+    }
+    /* 智能：到期优先 + 新词补齐 */
     const q = shuffle(due).slice(0, ROUND).concat(freshQ(fresh));
     // 都复习完且没有新词时，随机抽一批已学词"提前复习"，避免卡住
     if (!q.length) return shuffle(all).slice(0, ROUND);
     return q.slice(0, ROUND);
+  }
+
+  /* 某个词库档位的规模：总词数 / 到期数 / 新词数（给设置页显示用） */
+  function levelStats(lv) {
+    const all = poolWords(lv);
+    const store = readStore();
+    let due = 0;
+    let fresh = 0;
+    all.forEach((w) => {
+      const r = store[w.k];
+      if (!r) fresh += 1;
+      else if (isDue(r)) due += 1;
+    });
+    return { total: all.length, due, fresh };
   }
 
   /* 新词怎么抽：高频优先开着 → 按频次分从高到低排队（同分内随机）；
@@ -273,13 +307,19 @@
 
   /* ---------- 渲染 ---------- */
   /* 词形变化表：构建期写在词条上（'v goes went gone going'），同词跨册只存一份，
-     这里建 k → fm 的索引，非首次出现的词条也能查到 */
+     这里建 k → fm 的索引，非首次出现的词条也能查到。
+     words.js 是进背单词时才注入的（1.3MB），所以索引必须能重建一次。 */
   const FORMS = new Map();
   const FREQ = new Map(); // 词 → 中考频次分（构建期算好），高频优先排序用
-  ((window.WORDS && window.WORDS.words) || []).forEach((w) => {
-    if (w.fm && !FORMS.has(w.k)) FORMS.set(w.k, w.fm);
-    if (!FREQ.has(w.k)) FREQ.set(w.k, Number(w.f) || 0);
-  });
+  function buildWordIndex() {
+    FORMS.clear();
+    FREQ.clear();
+    ((window.WORDS && window.WORDS.words) || []).forEach((w) => {
+      if (w.fm && !FORMS.has(w.k)) FORMS.set(w.k, w.fm);
+      if (!FREQ.has(w.k)) FREQ.set(w.k, Number(w.f) || 0);
+    });
+  }
+  buildWordIndex();
   const FM_LABEL = {
     n: ["复数"],
     v: ["三单", "过去式", "过去分词", "现在分词"],
@@ -479,7 +519,7 @@
     }
     spell.typed = val;
     spell.checked = true;
-    const ok = val.toLowerCase() === spell.answer;
+    const ok = val.toLowerCase() === spell.answer && spell.hints.size === 0;
     const usedHint = spell.hints.size > 0;
     /* 判分后不再逐格显示输入的字母：直接给完整的正确单词，放大加粗 */
     const wlen = String(cur.w).length; // 长短语降一档字号，避免撑破卡片
@@ -491,14 +531,15 @@
     $("wSpell").classList.add("done"); // 收起输入框和提示按钮，只留反馈文字
     $("wCard").classList.add("done");
     $("wFeed").className = "wfeed " + (ok ? "ok" : "bad");
-    $("wFeed").textContent = ok
-      ? `${usedHint ? "✓ 拼对了 · 用过提示，下次还会考" : "✓ 拼对了"}`
+    $("wFeed").textContent = (val.toLowerCase() === spell.answer)
+      ? (usedHint ? "答案对 · 但用过提示，记错" : "✓ 拼对了")
       : "✗ 拼错了，看上面的单词";
     $("wHint").innerHTML = `看结果，按 ${K("Enter")} 下一题`;
     $("wKbd").innerHTML = `${K("Enter")} 下一题 · ${K("Tab")} 听一遍 · ${K("Esc")} 退出`;
     $("wNext").hidden = false;
 
     const key = cur.k;
+    bumpDaily("spell", ok); // 判过一次就算完成，记对错
     if (ok) {
       stat.spOk++;
       stat.ok++;
@@ -583,6 +624,7 @@
     }
     if (g === 2) stat.ok++;
     else stat.again++;
+    bumpDaily("card"); // 翻面后按了 1/2 才算完成一张；只翻面不判定不记
     applyGrade(cur.k, g === 2 ? 2 : 0);
     refreshCounts();
 
@@ -684,7 +726,7 @@
 
 
   /* ---------- 对外 ---------- */
-  function start(lv, onlyDue) {
+  function start(lv, rule) {
     if (Array.isArray(lv)) {
       const keys = lv.filter((k) => LEVEL_CN[k]);
       level = keys.length ? keys : ["primary"];
@@ -693,11 +735,14 @@
     }
     stat = { ok: 0, again: 0, spOk: 0, spBad: 0 };
     missed = [];
-    queue = buildQueue(level, onlyDue);
-    if (onlyDue && !queue.length) queue = buildQueue(level, false); // 没有待复习就按正常规则来
+    const r = RULES.includes(rule) ? rule : readWRule();
+    queue = buildQueue(level, r);
+    if (r === "dueonly" && !queue.length) queue = buildQueue(level, "smart"); // 没有待复习就回退到智能
     pos = 0;
     if (mode === "search") mode = "card"; // 从查词模式进新一轮 → 回到卡片
     syncModeChips();
+    $("wSetup").hidden = true;
+    $("words").classList.remove("is-setup");
     $("wSearch").hidden = true;
     $("wCard").hidden = false;
     $("wActions").hidden = false;
@@ -709,7 +754,82 @@
     render();
   }
 
-  window.WordBook = { start, finish, dueCount };
+  /* ---------- 本轮设置：选词库 / 数量 / 抽词规则 ----------
+     词库按「词数」分档，和首页的句子难度（按年级分档）是两套口径，
+     所以单独一套键（wlevels / wnum / wrule），互不影响。 */
+  const WLEVELS = ["all", "primary", "g7", "g8", "g9"];
+  const WNUMS = [["20", "20 个"], ["50", "50 个"], ["all", "全部"]];
+  const DEF_WLEVELS = ["primary"];
+
+  function readWLevels() {
+    let arr = [];
+    try {
+      const raw = Store.get("wlevels");
+      const v = raw ? JSON.parse(raw) : null;
+      arr = Array.isArray(v) ? v : typeof v === "string" ? [v] : [];
+    } catch (e) { arr = []; }
+    arr = arr.filter((k) => WLEVELS.includes(k));
+    if (!arr.length) return DEF_WLEVELS.slice();
+    if (arr.includes("all")) return ["all"];
+    return WLEVELS.filter((k) => arr.includes(k));
+  }
+  function saveWLevels(a) {
+    try { Store.set("wlevels", JSON.stringify(a)); } catch (e) {}
+  }
+  function readWNum() {
+    let v = "20";
+    try { v = Store.get("wnum") || Store.get("size") || "20"; } catch (e) {}
+    return WNUMS.some(([k]) => k === v) ? v : "20";
+  }
+  function readWRule() {
+    let v = "smart";
+    try { v = Store.get("wrule") || "smart"; } catch (e) {}
+    return RULES.includes(v) ? v : "smart";
+  }
+
+  function renderSetup() {
+    const lv = readWLevels();
+    $("wLevels").innerHTML = WLEVELS.map((k) => {
+      const n = poolWords(k).length;
+      const on = lv.includes(k) ? " is-on" : "";
+      return `<button class="chip${on}" type="button" data-wl="${k}"${n ? "" : " disabled"}>${LEVEL_CN[k]} · ${n} 词</button>`;
+    }).join("");
+    const num = readWNum();
+    $("wNums").innerHTML = WNUMS
+      .map(([k, t]) => `<button class="chip${num === k ? " is-on" : ""}" type="button" data-wn="${k}">${t}</button>`)
+      .join("");
+    const rule = readWRule();
+    $("wRules").innerHTML = RULES
+      .map((k) => `<button class="chip${rule === k ? " is-on" : ""}" type="button" data-wr="${k}">${RULE_CN[k]}</button>`)
+      .join("");
+    const st = levelStats(lv);
+    $("wSetupInfo").textContent = `这个范围共 ${st.total} 个词 · 已到期 ${st.due} · 还没学过 ${st.fresh}`;
+  }
+
+  /* 进背单词先到设置页，不直接开局（用户可能这一轮只想刷某一个词库） */
+  function openSetup(seedLevels) {
+    /* 首次进入（还没存过自己的词库选择）时继承首页已选的句子难度：
+       老用户之前在首页选的是初三，升级后点「背单词」不该突然掉回小学词库。
+       继承只发生一次 —— 存进 wlevels 后，之后一律按用户在这里选的来。 */
+    try {
+      if (!Store.get("wlevels") && Array.isArray(seedLevels) && seedLevels.length) {
+        const seed = seedLevels.filter((k) => WLEVELS.includes(k) && k !== "all");
+        if (seed.length) saveWLevels(WLEVELS.filter((k) => seed.includes(k)));
+      }
+    } catch (e) { /* 无 Store 时走默认 primary */ }
+    renderSetup();
+    $("wSetup").hidden = false;
+    $("words").classList.add("is-setup");
+    $("wCard").hidden = true;
+    $("wActions").hidden = true;
+    $("wDone").classList.remove("on");
+    $("wSearch").hidden = true;
+    $("wIdx").textContent = "—";
+    $("wTotal").textContent = "—";
+    $("wStat").textContent = "";
+  }
+
+  window.WordBook = { start, finish, dueCount, openSetup, levelStats, rebuildIndex: buildWordIndex };
 
 
   /* ---------- 绑定 ---------- */
@@ -718,6 +838,36 @@
     if (saved === "spell") mode = "spell";
   } catch (_) {}
   syncModeChips();
+
+  /* ---------- 本轮设置的交互 ---------- */
+  $("wLevels").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-wl]");
+    if (!b || b.disabled) return;
+    const k = b.dataset.wl;
+    let arr = readWLevels();
+    if (k === "all") {
+      arr = arr.length === 1 && arr[0] === "all" ? ["primary"] : ["all"];
+    } else {
+      arr = arr.filter((x) => x !== "all");
+      arr = arr.includes(k) ? arr.filter((x) => x !== k) : arr.concat(k);
+      if (!arr.length) arr = [k]; // 最后一个不许取消，避免空词库
+    }
+    saveWLevels(WLEVELS.filter((x) => arr.includes(x)));
+    renderSetup();
+  });
+  $("wNums").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-wn]");
+    if (!b) return;
+    try { Store.set("wnum", b.dataset.wn); } catch (err) {}
+    renderSetup();
+  });
+  $("wRules").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-wr]");
+    if (!b) return;
+    try { Store.set("wrule", b.dataset.wr); } catch (err) {}
+    renderSetup();
+  });
+  $("wStartBtn").addEventListener("click", () => start(readWLevels(), readWRule()));
 
   $("wModes").addEventListener("click", (e) => {
     const btn = e.target.closest(".wmode");
@@ -825,6 +975,35 @@
     counts = { due: 0, fresh: 0 };
     start(level);
   });
+
+  /* 清空本档案全部记录：背词 + 一句一屏的 FSRS 进度 + 最高连击。
+     与「重置进度」分开：只想重刷单词时不必连句子进度一起清。
+     同样是两步确认（3 秒内再点才执行），这一步不可恢复。 */
+  let clearAllTimer = 0;
+  const clearAllBtn = $("wResetAll");
+  function disarmClearAll() {
+    if (clearAllTimer) clearTimeout(clearAllTimer);
+    clearAllTimer = 0;
+    if (!clearAllBtn) return;
+    clearAllBtn.textContent = "清空全部";
+    clearAllBtn.classList.remove("is-armed");
+  }
+  if (clearAllBtn) {
+    clearAllBtn.addEventListener("click", () => {
+      if (!clearAllTimer) {
+        clearAllBtn.textContent = "再点一次：全清";
+        clearAllBtn.classList.add("is-armed");
+        clearAllTimer = setTimeout(disarmClearAll, 3000);
+        return;
+      }
+      disarmClearAll();
+      Store.set(KEY, "{}");            // 背词：Leitner 盒子 + 拼写错误次数
+      Store.set("srs.sent.v2", "{}");  // 一句一屏：FSRS 调度
+      Store.del("best");               // 最高连击
+      counts = { due: 0, fresh: 0 };
+      start(level);
+    });
+  }
 
   document.addEventListener("keydown", (e) => {
     if (!$("words").classList.contains("is-on")) return;
